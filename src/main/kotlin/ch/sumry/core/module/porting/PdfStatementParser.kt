@@ -34,7 +34,7 @@ object PdfStatementParser {
     /** Words whose baselines differ by less than this are on the same line. */
     private const val LINE_TOLERANCE = 3f
     /** A booking text continues for at most this many lines below its first. */
-    private const val MAX_CONTINUATION = 8
+    private const val MAX_CONTINUATION = 12
     /** ...and no further than this below the line before (about two and a half lines). */
     private const val CONTINUATION_GAP = 30f
 
@@ -182,6 +182,40 @@ object PdfStatementParser {
     }
 
     private fun isAmount(w: Word) = amountRe.matches(w.text)
+
+    private val thousandsLead = Regex("^[-−]?[0-9]{1,3}$")
+    private val thousandsRest = Regex("^[0-9]{3}(?:[.,][0-9]{2}-?)?$")
+    /** Widest gap PostFinance leaves where a thousands separator would be; a word space is wider in the amount columns. */
+    private const val THOUSANDS_GAP = 4.5f
+
+    /**
+     * PostFinance prints 1'724.35 as "1" and "724.35" with a thin gap instead of an apostrophe, so
+     * the text arrives as two words. Glue such groups back together, but only in the amount
+     * area (when the columns are known), so "NR. 1 234.00"-like booking text is left alone.
+     */
+    fun mergeThousands(words: List<Word>, amountArea: Float?): List<Word> {
+        if (words.size < 2) return words
+        val out = ArrayList<Word>(words.size)
+        var i = 0
+        while (i < words.size) {
+            var w = words[i]
+            if (thousandsLead.matches(w.text) && (amountArea == null || w.xEnd >= amountArea)) {
+                var j = i + 1
+                var merged = w
+                while (j < words.size) {
+                    val next = words[j]
+                    if (!thousandsRest.matches(next.text) || next.x - merged.xEnd > THOUSANDS_GAP) break
+                    merged = Word(merged.text + "'" + next.text, merged.x, next.xEnd, merged.y)
+                    j++
+                    if (next.text.length > 3) break // the group with the decimals ends the number
+                }
+                if (j > i + 1 && amountRe.matches(merged.text)) { out += merged; i = j; continue }
+            }
+            out += w
+            i++
+        }
+        return out
+    }
     private fun isDate(w: Word) = dateRe.matches(w.text) && date(w.text) != null
 
     private class Open(
@@ -199,6 +233,10 @@ object PdfStatementParser {
     fun parseLines(lines: List<Line>): ParseResult {
         val warnings = ArrayList<String>()
         val rows = ArrayList<ParsedRow>()
+        val unread = ArrayList<UnreadRow>()
+        fun unreadLine(line: Line, reason: String) {
+            unread += UnreadRow(line.no, reason, StatementDiagnostics.redactText(line.text))
+        }
         val firstHeaderIdx = lines.indexOfFirst { header(it) != null }
         val positional = firstHeaderIdx >= 0
         var columns: Columns? = null
@@ -217,6 +255,7 @@ object PdfStatementParser {
             // Check the booking against the balance column; a mismatch that the other
             // direction explains means the amount sat in the wrong column.
             var kind = o.kind
+            var rowWarning: String? = null
             if (running != null && o.balance != null) {
                 val plus = Money.of(running!! + o.amount)
                 val minus = Money.of(running!! - o.amount)
@@ -228,6 +267,7 @@ object PdfStatementParser {
                         warnings += "Line ${o.start.no}: direction corrected from the balance column"
                     } else {
                         warnings += "Line ${o.start.no}: balance does not add up (check this row)"
+                        rowWarning = "The bank's balance after this row is ${o.balance.toPlainString()}, the rows before it add up to ${(if (kind == TransactionKind.INCOME) plus else minus).toPlainString()}"
                     }
                 }
             }
@@ -236,16 +276,24 @@ object PdfStatementParser {
             // so it is the row's date and the booking day is kept beside it.
             val purchase = purchaseRe.find(raw)?.groupValues?.get(1)?.let { date(it) }
                 ?.takeIf { !it.isAfter(o.date) && !it.isBefore(o.date.minusDays(14)) }
+            val fx = CardText.fx(raw)
+            val merchant = CardText.merchant(raw)
+            val cleaned = CsvParsers.cleanPostFinance(raw).ifEmpty { raw }
             rows += ParsedRow(
                 line = o.start.no,
                 date = purchase ?: o.date,
                 bookingDate = if (purchase != null && purchase != o.date) o.date else null,
-                description = CsvParsers.cleanPostFinance(raw).ifEmpty { raw },
+                description = merchant ?: cleaned,
                 rawDescription = raw,
                 amount = o.amount,
                 kind = kind,
                 currency = null,
                 balanceAfter = o.balance,
+                originalAmount = fx?.originalAmount,
+                originalCurrency = fx?.originalCurrency,
+                fee = fx?.fee,
+                merchant = merchant,
+                warning = rowWarning,
             )
             lastBalanceAfterRows = false
         }
@@ -257,7 +305,7 @@ object PdfStatementParser {
             // Everything above the first header is letterhead: address, account, period.
             if (positional && idx < firstHeaderIdx) continue
 
-            val words = line.words
+            val words = mergeThousands(line.words, columns?.amountArea)
             val cols0 = columns
             // Card payments print the purchase date at the start of the second text line
             // ("APPLE PAY KAUF/DIENSTLEISTUNG VOM" / "01.10.2026 KARTENNUMMER ... MIGROS"). A date
@@ -305,7 +353,7 @@ object PdfStatementParser {
             if (amounts.isNotEmpty()) {
                 close()
                 val bookingDate = leadingDate ?: lastDate
-                if (bookingDate == null) { unparsed++; warnings += "Line ${line.no}: amount without a date"; continue }
+                if (bookingDate == null) { unparsed++; warnings += "Line ${line.no}: amount without a date"; unreadLine(line, "amount without a date"); continue }
                 var credit: BigDecimal? = null
                 var debit: BigDecimal? = null
                 var balance: BigDecimal? = null
@@ -324,7 +372,7 @@ object PdfStatementParser {
                 }
                 val (value, kind) = when {
                     credit != null && debit != null && credit!!.signum() != 0 && debit!!.signum() != 0 -> {
-                        unparsed++; warnings += "Line ${line.no}: both a credit and a debit - skipped"; continue
+                        unparsed++; warnings += "Line ${line.no}: both a credit and a debit - skipped"; unreadLine(line, "both a credit and a debit"); continue
                     }
                     credit != null && credit!!.signum() != 0 -> credit!!.abs() to TransactionKind.INCOME
                     debit != null && debit!!.signum() != 0 -> debit!!.abs() to TransactionKind.EXPENSE
@@ -341,7 +389,7 @@ object PdfStatementParser {
                         }
                         v.abs() to k
                     }
-                    else -> { unparsed++; warnings += "Line ${line.no}: figures but no credit or debit amount"; continue }
+                    else -> { unparsed++; warnings += "Line ${line.no}: figures but no credit or debit amount"; unreadLine(line, "figures but no credit or debit amount"); continue }
                 }
                 lastDate = bookingDate
                 open = Open(
@@ -371,7 +419,7 @@ object PdfStatementParser {
                 }
             }
             close()
-            if (leadingDate != null && text.isNotBlank()) { unparsed++; warnings += "Line ${line.no}: date but no amount" }
+            if (leadingDate != null && text.isNotBlank()) { unparsed++; warnings += "Line ${line.no}: date but no amount"; unreadLine(line, "date but no amount") }
         }
         close()
 
@@ -385,6 +433,6 @@ object PdfStatementParser {
             val prefixes = lines.map { "[p${it.page} x${it.x.toInt()}] " }
             warnings += StatementDiagnostics.block("PDF text", lines.map { it.text }, prefixes)
         }
-        return ParseResult(FORMAT, rows, warnings, from, to, opening, closing)
+        return ParseResult(FORMAT, rows, warnings, from, to, opening, closing, unread)
     }
 }

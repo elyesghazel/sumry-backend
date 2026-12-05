@@ -87,8 +87,10 @@ object StatementReader {
             it.copy(
                 description = maskAccounts(it.description).take(MAX_DESCRIPTION),
                 rawDescription = maskAccounts(it.rawDescription),
+                merchant = it.merchant?.let { m -> maskAccounts(m) },
             )
         },
         warnings = r.warnings.map { maskAccounts(it) },
+        unread = r.unread.map { it.copy(text = maskAccounts(it.text)) },
     )
 }

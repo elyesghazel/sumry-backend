@@ -20,7 +20,19 @@ data class ParsedRow(
     val balanceAfter: BigDecimal?,
     /** The day the bank booked it, when [date] is the earlier purchase day from the text. */
     val bookingDate: LocalDate? = null,
+    /** Foreign-currency card payments: what was charged before conversion ("USD 21.62"), or the CHF amount before the fee. */
+    val originalAmount: BigDecimal? = null,
+    val originalCurrency: String? = null,
+    /** The bank's processing fee included in [amount] ("1.5% Bearbeitungszuschlag"). */
+    val fee: BigDecimal? = null,
+    /** A readable merchant name when the booking text names a payment processor ("PAYPAL *FACEBOOK" -> "Meta"). */
+    val merchant: String? = null,
+    /** Set when the row was read but something about it looks wrong (its balance does not add up). */
+    val warning: String? = null,
 )
+
+/** A line that looked like a booking but could not be read; [text] is redacted. */
+data class UnreadRow(val line: Int, val reason: String, val text: String)
 
 data class ParseResult(
     val format: String,
@@ -31,6 +43,7 @@ data class ParseResult(
     val statementTo: LocalDate? = null,
     val openingBalance: BigDecimal? = null,
     val closingBalance: BigDecimal? = null,
+    val unread: List<UnreadRow> = emptyList(),
 )
 
 /**
@@ -117,10 +130,14 @@ object CsvParsers {
         Regex("^(?:(?:APPLE|GOOGLE|SAMSUNG)\\s+PAY\\s+)?(?:KAUF)?/?(?:KAUF/DIENSTLEISTUNG|DIENSTLEISTUNG|ONLINE-SHOPPING|ONLINE-EINKAUF|EINKAUF|BARGELDBEZUG)\\s+VOM(?:\\s+\\d{2}\\.\\d{2}\\.\\d{4})?\\s*", RegexOption.IGNORE_CASE),
         Regex("KARTEN\\s*(?:NR\\.?|NUMMER)\\s*:?\\s*[X\\d]+\\s*", RegexOption.IGNORE_CASE),
         Regex("^TWINT\\s+GELD\\s+(?:SENDEN|EMPFANGEN)\\s+VOM(?:\\s+\\d{2}\\.\\d{2}\\.\\d{4})?\\s*", RegexOption.IGNORE_CASE),
-        Regex("^(TWINT\\s+(KAUF|ZAHLUNG|GUTSCHRIFT)|E-BANKING-AUFTRAG|GUTSCHRIFT|LASTSCHRIFT|DAUERAUFTRAG|ÜBERTRAG|ZAHLUNG)\\s*(VOM\\s+\\d{2}\\.\\d{2}\\.\\d{4})?\\s*", RegexOption.IGNORE_CASE),
+        Regex("^(TWINT\\s+(KAUF/DIENSTLEISTUNG|KAUF|ZAHLUNG|GUTSCHRIFT)|E-BANKING-AUFTRAG|GUTSCHRIFT|LASTSCHRIFT|DAUERAUFTRAG|ÜBERTRAG|ZAHLUNG)\\s*(VOM\\s+\\d{2}\\.\\d{2}\\.\\d{4})?\\s*", RegexOption.IGNORE_CASE),
         // Credits name the payer after the (masked) account: "CH•• … 1765 ABSENDER: DIGITEC ...".
         Regex("^(?:[A-Z]{2}•• … [A-Z0-9]{4}\\s+)?(?:AUFTRAGGEBER|ABSENDER|SENDER|EMPFÄNGER|EMPFAENGER)\\s*:\\s*", RegexOption.IGNORE_CASE),
         Regex("\\s+(REFERENZ|MITTEILUNGEN?|REF\\.?)\\s*:?.*$", RegexOption.IGNORE_CASE),
+        // Foreign-currency card payments: conversion and fee lines, read into their own fields.
+        Regex("\\b[A-Z]{3}\\s+[0-9'’ ]*[0-9][.,][0-9]{2}\\s+ZUM\\s+KURS\\s+VON\\s+[0-9.,]+\\s*", RegexOption.IGNORE_CASE),
+        Regex("\\bBETRAG\\s+IN\\s+KONTOW(?:Ä|AE)HRUNG\\s+[0-9'’ ]*[0-9][.,][0-9]{2}\\s*", RegexOption.IGNORE_CASE),
+        Regex("\\b[0-9]+(?:[.,][0-9]+)?\\s*%\\s+BEARBEITUNGSZUSCHLAG\\s+(?:CHF\\s+)?[0-9'’]*[0-9][.,][0-9]{2}\\s*", RegexOption.IGNORE_CASE),
         Regex("\\s{2,}"),
     )
 
