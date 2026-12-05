@@ -2,7 +2,9 @@ package ch.sumry.core.module.transaction.mapper
 
 import ch.sumry.core.module.category.model.Category
 import ch.sumry.core.module.transaction.dto.TransactionCreateDTO
+import ch.sumry.core.module.transaction.dto.TransactionReceivableDTO
 import ch.sumry.core.module.transaction.dto.TransactionResponseDTO
+import java.util.UUID
 import ch.sumry.core.module.transaction.model.Transaction
 import ch.sumry.core.module.user.model.UserAccount
 import ch.sumry.core.types.TransactionKind
@@ -10,7 +12,7 @@ import ch.sumry.core.types.money
 
 object TransactionMapper {
 
-    fun toDto(entity: Transaction): TransactionResponseDTO =
+    fun toDto(entity: Transaction, receivables: List<TransactionReceivableDTO> = emptyList()): TransactionResponseDTO =
         TransactionResponseDTO(
             id = entity.id,
             amount = entity.amount,
@@ -27,10 +29,17 @@ object TransactionMapper {
             currency = entity.currency,
             fxRate = entity.fxRate,
             baseAmount = entity.baseAmount,
+            reimbursable = entity.reimbursable.money(),
+            repayment = entity.repayment.money(),
+            ownAmount = entity.ownAmount(),
+            receivables = receivables,
         )
 
-    fun toDtoList(entities: List<Transaction>): List<TransactionResponseDTO> =
-        entities.map { toDto(it) }
+    fun toDtoList(
+        entities: List<Transaction>,
+        receivables: Map<UUID, List<TransactionReceivableDTO>> = emptyMap(),
+    ): List<TransactionResponseDTO> =
+        entities.map { toDto(it, receivables[it.id].orEmpty()) }
 
 
     fun fromDtoToEntity(

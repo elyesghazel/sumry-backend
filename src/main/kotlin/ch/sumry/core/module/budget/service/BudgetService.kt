@@ -6,6 +6,8 @@ import ch.sumry.core.module.budget.dto.BudgetProgressDTO
 import ch.sumry.core.module.budget.dto.BudgetResponseDTO
 import ch.sumry.core.module.budget.dto.BudgetUpdateDTO
 import ch.sumry.core.module.budget.model.Budget
+import ch.sumry.core.module.budget.model.BudgetLimit
+import ch.sumry.core.module.budget.repo.BudgetLimitRepository
 import ch.sumry.core.module.budget.repo.BudgetRepository
 import ch.sumry.core.module.category.repo.CategoryRepository
 import ch.sumry.core.module.transaction.repo.TransactionRepository
@@ -29,7 +31,8 @@ class BudgetService(
     private val budgetRepository: BudgetRepository,
     private val transactionRepository: TransactionRepository,
     private val categoryRepository: CategoryRepository,
-    private val userRepository: UserRepository
+    private val userRepository: UserRepository,
+    private val limits: BudgetLimitRepository,
 ) {
     fun getAllFromPrincipal(principal: Principal): List<BudgetResponseDTO> =
         budgetRepository.findAllByUserId(UUID.fromString(principal.name)).map { toDto(it) }
@@ -37,9 +40,9 @@ class BudgetService(
     /**
      * Progress of every budget for the period containing [date].
      *
-     * With rollover on, the limit for this period is the configured amount plus whatever
-     * the earlier periods left over (or overspent), walked back to the budget's creation
-     * and capped at two years so an old budget stays cheap to evaluate.
+     * With rollover on, the limit for this period is its own limit plus the carry: what the
+     * periods since rollover was switched on left over (or overspent), each with the limit it
+     * had then. See [carryInto] for the caps.
      */
     fun getBudgetProgress(userId: UUID, date: LocalDate): List<BudgetProgressDTO> {
         val today = LocalDate.now()
@@ -47,12 +50,13 @@ class BudgetService(
             val categoryId = budget.category?.id!!
             val period = budget.period.periodContaining(date, budget.startDay)
             val spent = spentIn(userId, categoryId, period)
+            val history = limits.findByBudget_IdOrderByValidFromAsc(budget.id!!)
+            val limit = limitFor(budget, history, period)
 
-            val carry = if (budget.rollover) carryInto(userId, categoryId, budget, period) else Money.ZERO
-            val effective = (budget.maxAmount + carry).money()
+            val carry = if (budget.rollover) carryInto(userId, categoryId, budget, history, period) else Money.ZERO
+            val effective = (limit + carry).money()
             val remaining = (effective - spent).money()
-            val percentage = if (effective.signum() > 0)
-                spent.divide(effective, 6, RoundingMode.HALF_UP).toDouble() * 100 else 100.0
+            val percentage = percentage(spent, effective, limit)
 
             // Pace compares the share spent with the share of the period that has elapsed.
             val totalDays = ChronoUnit.DAYS.between(period.start, period.end).toInt().coerceAtLeast(1)
@@ -75,7 +79,7 @@ class BudgetService(
 
             BudgetProgressDTO(
                 categoryLabel = budget.category?.label ?: "Unknown",
-                limitAmount = budget.maxAmount,
+                limitAmount = limit,
                 spentAmount = spent,
                 remaining = remaining,
                 percentage = percentage,
@@ -90,6 +94,8 @@ class BudgetService(
                 effectiveLimit = effective,
                 pace = pace,
                 perDayLeft = perDayLeft,
+                overBy = (spent - effective).max(Money.ZERO).money(),
+                rolloverSince = budget.rolloverSince,
             )
         }
     }
@@ -102,26 +108,79 @@ class BudgetService(
         return transactionRepository.getSpentAmountForCategory(userId, categoryId, start, end).money().abs()
     }
 
-    private fun carryInto(userId: UUID, categoryId: UUID, budget: Budget, current: Period): BigDecimal {
-        val created = budget.createdAt.toInstant().atZone(ZoneId.systemDefault()).toLocalDate()
-        val firstPeriod = budget.period.periodContaining(created, budget.startDay)
-        var carry = Money.ZERO
+    /**
+     * What the past periods hand to [current]: from the period containing `rolloverSince`
+     * (never earlier) up to the one before [current], at most [MAX_ROLLOVER_PERIODS] back.
+     * Walking forward, each period adds its limit minus its spending, and the running carry is
+     * held within ±1× that period's limit: one bad month can't sink a year, and savings can
+     * build up at most one period's worth.
+     */
+    private fun carryInto(userId: UUID, categoryId: UUID, budget: Budget, history: List<BudgetLimit>, current: Period): BigDecimal {
+        val since = budget.rolloverSince ?: return Money.ZERO
+        val firstPeriod = budget.period.periodContaining(since, budget.startDay)
+        val past = ArrayList<Period>()
         var p = budget.period.previous(current)
-        var steps = 0
-        while (!p.start.isBefore(firstPeriod.start) && steps++ < MAX_ROLLOVER_PERIODS) {
-            carry = (carry + budget.maxAmount - spentIn(userId, categoryId, p)).money()
+        while (!p.start.isBefore(firstPeriod.start) && past.size < MAX_ROLLOVER_PERIODS) {
+            past += p
             p = budget.period.previous(p)
         }
+        var carry = Money.ZERO
+        for (period in past.asReversed()) {
+            val limit = limitFor(budget, history, period)
+            val next = carry + limit - spentIn(userId, categoryId, period)
+            carry = next.max(limit.negate()).min(limit).money()
+        }
         return carry
+    }
+
+    /** The limit in force on the period's last day; the oldest known one before any history. */
+    private fun limitFor(budget: Budget, history: List<BudgetLimit>, period: Period): BigDecimal {
+        if (history.isEmpty()) return budget.maxAmount
+        return (history.lastOrNull { !it.validFrom.isAfter(period.lastDay) } ?: history.first()).amount.money()
+    }
+
+    /**
+     * The real share of the effective limit, uncapped (143.0 = 43 % over). When carry has
+     * used the whole limit up front (effective ≤ 0), the period starts at 100 % and spending
+     * adds its share of the period's own limit.
+     */
+    private fun percentage(spent: BigDecimal, effective: BigDecimal, limit: BigDecimal): Double = when {
+        effective.signum() > 0 -> spent.multiply(BigDecimal(100)).divide(effective, 2, RoundingMode.HALF_UP).toDouble()
+        limit.signum() > 0 -> BigDecimal(100).add(spent.multiply(BigDecimal(100)).divide(limit, 2, RoundingMode.HALF_UP)).toDouble()
+        else -> 100.0
+    }
+
+    /** Records [amount] as the limit from today on (one row per day; a later change the same day replaces it). */
+    private fun recordLimit(budget: Budget, amount: BigDecimal) {
+        val today = LocalDate.now()
+        if (limits.findByBudget_IdOrderByValidFromAsc(budget.id!!).isEmpty()) {
+            // No history yet: the limit so far held since creation.
+            val created = budget.createdAt.toInstant().atZone(ZoneId.systemDefault()).toLocalDate()
+            if (created.isBefore(today)) limits.save(BudgetLimit(budget = budget, amount = budget.maxAmount.money(), validFrom = created))
+        }
+        val row = limits.findByBudget_IdAndValidFrom(budget.id!!, today) ?: BudgetLimit(budget = budget, validFrom = today)
+        row.amount = amount.money()
+        limits.save(row)
     }
 
     @Transactional
     fun update(id: UUID, dto: BudgetUpdateDTO, principal: Principal): BudgetResponseDTO {
         val budget = owned(id, UUID.fromString(principal.name))
-        dto.limitAmount?.let { budget.maxAmount = it.money() }
+        val wasRollover = budget.rollover
+        val oldShape = budget.period to budget.startDay
+        dto.limitAmount?.let {
+            if (it.money().compareTo(budget.maxAmount) != 0) recordLimit(budget, it)
+            budget.maxAmount = it.money()
+        }
         dto.period?.let { budget.period = it }
         dto.rollover?.let { budget.rollover = it }
         dto.startDay?.let { budget.startDay = validStartDay(it) }
+        budget.rolloverSince = when {
+            !budget.rollover -> null
+            // Switched on now, or the periods themselves changed: carry starts afresh today.
+            !wasRollover || oldShape != (budget.period to budget.startDay) -> LocalDate.now()
+            else -> budget.rolloverSince ?: LocalDate.now()
+        }
         return toDto(budgetRepository.save(budget))
     }
 
@@ -140,8 +199,11 @@ class BudgetService(
             period = dto.period,
             rollover = dto.rollover,
             startDay = validStartDay(dto.startDay),
+            rolloverSince = if (dto.rollover) LocalDate.now() else null,
         )
-        return toDto(budgetRepository.save(budget))
+        val saved = budgetRepository.save(budget)
+        recordLimit(saved, saved.maxAmount)
+        return toDto(saved)
     }
 
     @Transactional
@@ -168,6 +230,7 @@ class BudgetService(
         period = entity.period,
         rollover = entity.rollover,
         startDay = entity.startDay,
+        rolloverSince = entity.rolloverSince,
     )
 
     private companion object {

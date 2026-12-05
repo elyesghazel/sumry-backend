@@ -21,6 +21,7 @@ import ch.sumry.core.module.transaction.model.Transaction
 import ch.sumry.core.module.transaction.repo.TransactionRepository
 import ch.sumry.core.module.transaction.repo.TransactionSearch
 import ch.sumry.core.module.rule.service.RuleService
+import ch.sumry.core.module.receivable.service.ReceivableService
 import ch.sumry.core.module.fx.FxService
 import ch.sumry.core.module.user.repo.UserPreferencesRepository
 import ch.sumry.core.module.user.model.UserAccount
@@ -62,6 +63,7 @@ class TransactionService(
     private val rules: RuleService,
     private val fx: FxService,
     private val preferences: UserPreferencesRepository,
+    private val receivables: ReceivableService,
 ) {
 
     // ---------------------------------------------------------------- helpers
@@ -126,15 +128,18 @@ class TransactionService(
 
         val transactions = transactionRepository.findByUserAccount_User_Id(userId)
 
-        return TransactionMapper.toDtoList(transactions)
+        return TransactionMapper.toDtoList(transactions, receivables.briefsFor(transactions))
     }
+
+    private fun toDto(transaction: Transaction): TransactionResponseDTO =
+        TransactionMapper.toDto(transaction, receivables.briefsFor(listOf(transaction))[transaction.id].orEmpty())
 
     /** Filtered, sorted, paged — the list the Activity screen scrolls, with totals for the whole match. */
     fun search(query: TransactionSearchQuery, principal: Principal): TransactionPageDTO {
         val userId = UUID.fromString(principal.name)
         val page = transactionRepository.findAll(search.specification(userId, query), search.pageable(query))
         return TransactionPageDTO(
-            items = TransactionMapper.toDtoList(page.content),
+            items = TransactionMapper.toDtoList(page.content, receivables.briefsFor(page.content)),
             page = page.number,
             size = page.size,
             total = page.totalElements,
@@ -256,7 +261,15 @@ class TransactionService(
         userAccountRepository.save(userAccountEntity)
         transactionRepository.save(transaction)
 
-        return TransactionMapper.toDto(transaction)
+        // 6. Who pays it back: asked for explicitly, or by a receivable rule.
+        val repay = dto.repay
+        if (repay != null) {
+            receivables.createFor(authenticatedUserId, transaction, repay.person, repay.amount, repay.share)
+        } else if (dto.applyRepayRules != false) {
+            receivables.applyRules(authenticatedUserId, transaction)
+        }
+
+        return toDto(transaction)
     }
 
     @Transactional
@@ -279,6 +292,9 @@ class TransactionService(
             deleteTransfer(groupId, principal)
             return
         }
+
+        // Its receivables go with it; settlements it paid reopen their receivables.
+        receivables.detach(transaction)
 
         val account = transaction.userAccount!!
         revertEffect(account, transaction.effectiveKind(), transaction.amount.orZero())
@@ -316,6 +332,14 @@ class TransactionService(
             oldAccount
         }
 
+        // Receivables and settlements pin the amount floor, the kind and the currency.
+        val newAmount = dto.amount?.money() ?: transaction.amount.orZero()
+        val newKind = dto.categoryLabel?.let { label ->
+            categoryRepository.findByLabelAndUser_IdAndIsActiveTrue(label, userId).orElse(null)
+                ?.categoryType?.let { TransactionKind.of(it) }
+        } ?: transaction.effectiveKind()
+        receivables.checkEdit(transaction, newAmount, newKind, targetAccount.currency)
+
         // 4. Revert the old effect from the old account
         revertEffect(oldAccount, transaction.effectiveKind(), transaction.amount.orZero())
         userAccountRepository.save(oldAccount)
@@ -349,7 +373,7 @@ class TransactionService(
         userAccountRepository.save(targetAccount)
         val savedTransaction = transactionRepository.save(transaction)
 
-        return TransactionMapper.toDto(savedTransaction)
+        return toDto(savedTransaction)
     }
 
     // -------------------------------------------------------------- transfers
@@ -390,6 +414,7 @@ class TransactionService(
 
         val outLeg = legs.first { it.effectiveKind() == TransactionKind.TRANSFER_OUT }
         val inLeg = legs.first { it.effectiveKind() == TransactionKind.TRANSFER_IN }
+        receivables.checkTransferRewrite(legs)
 
         // Revert both legs before recomputing.
         revertEffect(outLeg.userAccount!!, TransactionKind.TRANSFER_OUT, outLeg.amount.orZero())
@@ -436,6 +461,7 @@ class TransactionService(
         val legs = ownedTransferLegs(groupId, userId)
 
         legs.forEach { leg ->
+            receivables.detach(leg)
             val account = leg.userAccount!!
             revertEffect(account, leg.effectiveKind(), leg.amount.orZero())
             userAccountRepository.save(account)
@@ -598,12 +624,12 @@ class TransactionService(
         // Transfers move money between the user's own accounts — they are neither income nor expense.
         val income = monthlyTransactions
             .filter { it.effectiveKind() == TransactionKind.INCOME }
-            .map { it.baseAmount }
+            .map { it.ownBaseAmount() }
             .sumMoney()
 
         val expenses = monthlyTransactions
             .filter { it.effectiveKind() == TransactionKind.EXPENSE }
-            .map { it.baseAmount.abs() }
+            .map { it.ownBaseAmount().abs() }
             .sumMoney()
 
         return CashflowDTO(

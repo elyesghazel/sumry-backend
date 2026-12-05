@@ -4,6 +4,8 @@ import ch.sumry.core.module.category.model.Category
 import ch.sumry.core.module.user.model.UserAccount
 import ch.sumry.core.privacy.maskAccounts
 import ch.sumry.core.types.TransactionKind
+import ch.sumry.core.types.money
+import ch.sumry.core.types.orZero
 import jakarta.persistence.*
 import java.math.BigDecimal
 import java.util.*
@@ -55,6 +57,27 @@ class Transaction (
     @Column(name = "base_amount", precision = 14, scale = 2, nullable = false)
     var baseAmount: BigDecimal = BigDecimal.ZERO,
 
+    /**
+     * On an expense: the part others will pay back (sum of its receivables, open or settled).
+     * Kept in sync by ReceivableService; in [currency].
+     */
+    @Column(name = "reimbursable", precision = 14, scale = 2, nullable = false)
+    var reimbursable: BigDecimal = BigDecimal.ZERO,
+
+    /**
+     * On an incoming transaction: the part that settled receivables, i.e. was not income
+     * but money coming back. Kept in sync by ReceivableService; in [currency].
+     */
+    @Column(name = "repayment", precision = 14, scale = 2, nullable = false)
+    var repayment: BigDecimal = BigDecimal.ZERO,
+
+    /**
+     * [ownBaseAmount] as Postgres computes it (a generated column), for queries that sum
+     * in the database. Read-only here and stale until the row is read again.
+     */
+    @Column(name = "own_base_amount", precision = 14, scale = 2, insertable = false, updatable = false)
+    var ownBaseAmountColumn: BigDecimal? = null,
+
     ) {
     constructor(
         amount: BigDecimal,
@@ -86,6 +109,17 @@ class Transaction (
     fun maskAccountNumbers() {
         description = maskAccounts(description)
     }
+
+    /** What the user really spent or earned, in [currency]: amount minus reimbursable / repayment. */
+    fun ownAmount(): BigDecimal = (amount.orZero() - reimbursable - repayment).money()
+
+    /**
+     * [ownAmount] in the base currency — what every spending and income statistic sums.
+     * Same formula as the generated column `own_base_amount`.
+     */
+    fun ownBaseAmount(): BigDecimal =
+        if (reimbursable.signum() == 0 && repayment.signum() == 0) baseAmount
+        else ownAmount().multiply(fxRate).money()
 
     /**
      * The kind of this transaction, falling back to the category type for rows written before

@@ -56,13 +56,14 @@ class StatementService(
         val rows = all.filter { ym(it.date!!) == month && !it.effectiveKind().isTransfer }
         val prev = all.filter { ym(it.date!!) == month.minusMonths(1) && !it.effectiveKind().isTransfer }
 
-        val income = rows.filter { it.effectiveKind() == TransactionKind.INCOME }.map { it.baseAmount }.sumMoney()
-        val expense = rows.filter { it.effectiveKind() == TransactionKind.EXPENSE }.map { it.baseAmount }.sumMoney()
+        val income = rows.filter { it.effectiveKind() == TransactionKind.INCOME }.map { it.ownBaseAmount() }.sumMoney()
+        val expense = rows.filter { it.effectiveKind() == TransactionKind.EXPENSE }.map { it.ownBaseAmount() }.sumMoney()
         val net = (income - expense).money()
 
-        val expenses = rows.filter { it.effectiveKind() == TransactionKind.EXPENSE }
+        // Expenses paid back in full are not the user's spending, so they stay out of the breakdown.
+        val expenses = rows.filter { it.effectiveKind() == TransactionKind.EXPENSE && it.ownBaseAmount().signum() > 0 }
         val byCat = expenses.groupBy { it.category?.label ?: "Uncategorised" }
-            .map { (label, txs) -> Triple(label, txs.map { it.baseAmount }.sumMoney(), txs.firstOrNull()?.category?.color) }
+            .map { (label, txs) -> Triple(label, txs.map { it.ownBaseAmount() }.sumMoney(), txs.firstOrNull()?.category?.color) }
             .sortedByDescending { it.second }
         val top = byCat.take(8).map { StatementLine(it.first, it.second, share(it.second, expense), it.third) }.toMutableList()
         val rest = byCat.drop(8)
@@ -70,8 +71,8 @@ class StatementService(
             val sum = rest.map { it.second }.sumMoney()
             top += StatementLine("Other (${rest.size})", sum, share(sum, expense), null)
         }
-        val largest = expenses.sortedByDescending { it.baseAmount }.take(5).map {
-            StatementEntry(it.date!!.toInstant().atZone(zone).toLocalDate(), it.description, it.category?.label, it.userAccount?.accountName, it.baseAmount)
+        val largest = expenses.sortedByDescending { it.ownBaseAmount() }.take(5).map {
+            StatementEntry(it.date!!.toInstant().atZone(zone).toLocalDate(), it.description, it.category?.label, it.userAccount?.accountName, it.ownBaseAmount())
         }
 
         // Balances at month end: today's balances with everything booked afterwards undone.
@@ -97,8 +98,8 @@ class StatementService(
             expense = expense,
             net = net,
             savingsRate = if (income.signum() > 0) net.divide(income, 4, RoundingMode.HALF_UP).toDouble() else null,
-            previousIncome = prev.filter { it.effectiveKind() == TransactionKind.INCOME }.map { it.baseAmount }.sumMoney(),
-            previousExpense = prev.filter { it.effectiveKind() == TransactionKind.EXPENSE }.map { it.baseAmount }.sumMoney(),
+            previousIncome = prev.filter { it.effectiveKind() == TransactionKind.INCOME }.map { it.ownBaseAmount() }.sumMoney(),
+            previousExpense = prev.filter { it.effectiveKind() == TransactionKind.EXPENSE }.map { it.ownBaseAmount() }.sumMoney(),
             byCategory = top,
             largest = largest,
             budgets = budgetLines,
