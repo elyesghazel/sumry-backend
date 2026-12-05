@@ -21,9 +21,27 @@ class AccountDeletionIntegrationTest : DatabaseIntegrationTest() {
         )
         jdbc.update("INSERT INTO user_accounts (id, account_name, current_balance, user_id) VALUES (?, 'Main', 100, ?)", account, userId)
         jdbc.update("INSERT INTO categories (id, label, category_type, user_id) VALUES (?, 'Food', 'EXPENSE', ?)", category, userId)
+        val expense = UUID.randomUUID()
         jdbc.update(
-            "INSERT INTO transactions (id, amount, kind, category_id, user_account_id, base_amount) VALUES (?, 12.5, 'EXPENSE', ?, ?, 12.5)",
-            UUID.randomUUID(), category, account,
+            "INSERT INTO transactions (id, amount, kind, category_id, user_account_id, base_amount, reimbursable) VALUES (?, 12.5, 'EXPENSE', ?, ?, 12.5, 5)",
+            expense, category, account,
+        )
+        val receivable = UUID.randomUUID()
+        jdbc.update(
+            "INSERT INTO receivables (id, user_id, transaction_id, person, person_key, amount) VALUES (?, ?, ?, 'Mama', 'mama', 5)",
+            receivable, userId, expense,
+        )
+        jdbc.update(
+            "INSERT INTO receivable_settlements (id, receivable_id, amount, date) VALUES (?, ?, 2, current_date)",
+            UUID.randomUUID(), receivable,
+        )
+        jdbc.update(
+            "INSERT INTO receivable_rules (id, user_id, pattern, person) VALUES (?, ?, 'alaa', 'Mama')",
+            UUID.randomUUID(), userId,
+        )
+        jdbc.update(
+            "INSERT INTO receivable_aliases (id, user_id, person_key, alias) VALUES (?, ?, 'mama', ?)",
+            UUID.randomUUID(), userId, "payer " + userId,
         )
         jdbc.update("INSERT INTO user_budgets (id, max_amount, category_id, user_id) VALUES (?, 300, ?, ?)", UUID.randomUUID(), category, userId)
         jdbc.update(
@@ -62,6 +80,12 @@ class AccountDeletionIntegrationTest : DatabaseIntegrationTest() {
         "goals" to count("SELECT count(*) FROM goals WHERE user_id = ?", userId),
         "invite_codes" to count("SELECT count(*) FROM invite_codes WHERE created_by = ? OR used_by = ?", userId, userId),
         "password_reset_tokens" to count("SELECT count(*) FROM password_reset_tokens WHERE user_id = ?", userId),
+        "receivables" to count("SELECT count(*) FROM receivables WHERE user_id = ?", userId),
+        "receivable_settlements" to count(
+            "SELECT count(*) FROM receivable_settlements s JOIN receivables r ON r.id = s.receivable_id WHERE r.user_id = ?", userId,
+        ),
+        "receivable_rules" to count("SELECT count(*) FROM receivable_rules WHERE user_id = ?", userId),
+        "receivable_aliases" to count("SELECT count(*) FROM receivable_aliases WHERE user_id = ?", userId),
     )
 
     private fun deleteMe(token: String, password: String) = mockMvc.perform(
@@ -106,6 +130,7 @@ class AccountDeletionIntegrationTest : DatabaseIntegrationTest() {
             setOf(
                 "user_preferences", "user_accounts", "categories", "transactions", "user_budgets",
                 "planned_transactions", "category_rules", "goals", "invite_codes", "password_reset_tokens",
+                "receivables", "receivable_rules", "receivable_aliases",
             ),
             referencing,
         )

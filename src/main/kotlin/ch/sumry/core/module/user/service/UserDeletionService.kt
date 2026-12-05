@@ -21,6 +21,17 @@ class UserDeletionService(private val jdbc: JdbcTemplate) {
         val accounts = "SELECT id FROM user_accounts WHERE user_id = ?"
         val categories = "SELECT id FROM categories WHERE user_id = ?"
 
+        val transactions = "SELECT id FROM transactions WHERE user_account_id IN ($accounts) OR category_id IN ($categories)"
+
+        // Receivables point at transactions, so they go first.
+        jdbc.update(
+            "DELETE FROM receivable_settlements WHERE receivable_id IN (SELECT id FROM receivables WHERE user_id = ?) " +
+                "OR transaction_id IN ($transactions)",
+            userId, userId, userId,
+        )
+        jdbc.update("DELETE FROM receivables WHERE user_id = ? OR transaction_id IN ($transactions)", userId, userId, userId)
+        jdbc.update("DELETE FROM receivable_rules WHERE user_id = ?", userId)
+        jdbc.update("DELETE FROM receivable_aliases WHERE user_id = ?", userId)
         jdbc.update(
             "DELETE FROM transactions WHERE user_account_id IN ($accounts) OR category_id IN ($categories)",
             userId, userId,

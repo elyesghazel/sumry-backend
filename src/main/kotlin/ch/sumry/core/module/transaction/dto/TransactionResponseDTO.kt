@@ -26,4 +26,18 @@ data class TransactionResponseDTO(
     val currency: String = "CHF",
     val fxRate: BigDecimal = BigDecimal.ONE,
     val baseAmount: BigDecimal? = amount,
+    /** Expense: the part others pay back. In the account currency, 0 when none. */
+    val reimbursable: BigDecimal = BigDecimal.ZERO,
+    /** Income / transfer in: the part that settled receivables. 0 when none. */
+    val repayment: BigDecimal = BigDecimal.ZERO,
+    /** amount - reimbursable - repayment: what every spending and income statistic counts. */
+    val ownAmount: BigDecimal? = amount,
+    val receivables: List<TransactionReceivableDTO> = emptyList(),
+)
+
+data class TransactionReceivableDTO(
+    val id: UUID,
+    val person: String,
+    val amount: BigDecimal,
+    val open: BigDecimal,
 )

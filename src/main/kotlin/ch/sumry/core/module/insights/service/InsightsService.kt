@@ -45,6 +45,8 @@ class InsightsService(
         val since = today.minusMonths(15)
         val rows = transactions.findByUserAccount_User_Id(userId)
             .filter { it.effectiveKind() == TransactionKind.EXPENSE && it.date != null && localDate(it).isAfter(since) }
+            // Paid in full for someone else: not the user's own spending, not their subscription.
+            .filter { it.ownBaseAmount().signum() > 0 }
         val plannedNames = planned.findByUser_IdAndIsActiveTrueOrderByStartDateAsc(userId)
             .mapNotNull { it.name?.let { n -> normalise(n) } }.toSet()
 
@@ -65,7 +67,7 @@ class InsightsService(
             val tolerance = maxOf(4.0, medianGap * 0.2)
             val steadyGaps = gaps.count { abs(it - medianGap) <= tolerance }.toDouble() / gaps.size
             if (steadyGaps < 0.6) continue
-            val amounts = sorted.map { it.baseAmount.toDouble() }
+            val amounts = sorted.map { it.ownBaseAmount().toDouble() }
             val medianAmount = median(amounts)
             val steadyAmounts = amounts.count { abs(it - medianAmount) <= medianAmount * 0.15 + 0.5 }.toDouble() / amounts.size
             if (steadyAmounts < 0.6) continue
@@ -91,7 +93,7 @@ class InsightsService(
                 categoryColor = category?.color,
                 accountId = account?.id,
                 accountName = account?.accountName,
-                paidLast12Months = sorted.filter { localDate(it).isAfter(today.minusYears(1)) }.map { it.baseAmount }.sumMoney(),
+                paidLast12Months = sorted.filter { localDate(it).isAfter(today.minusYears(1)) }.map { it.ownBaseAmount() }.sumMoney(),
                 planned = key in plannedNames,
             )
         }
@@ -131,14 +133,14 @@ class InsightsService(
             .flatMap { listOfNotNull(it.name, it.description) }.map { normalise(it) }.filter { it.isNotBlank() }.toSet()
 
         fun inMonth(m: YearMonth) = all.filter { YearMonth.from(localDate(it)) == m }
-        fun spent(txs: List<Transaction>) = txs.filter { it.effectiveKind() == TransactionKind.EXPENSE }.map { it.baseAmount }.sumMoney()
+        fun spent(txs: List<Transaction>) = txs.filter { it.effectiveKind() == TransactionKind.EXPENSE }.map { it.ownBaseAmount() }.sumMoney()
         fun everyday(txs: List<Transaction>) = txs.filter {
             it.effectiveKind() == TransactionKind.EXPENSE && normalise(it.description ?: "") !in plannedNames
-        }.map { it.baseAmount }.sumMoney()
+        }.map { it.ownBaseAmount() }.sumMoney()
 
         val thisMonth = inMonth(month).filter { !localDate(it).isAfter(today) }
         val spentSoFar = spent(thisMonth)
-        val incomeSoFar = thisMonth.filter { it.effectiveKind() == TransactionKind.INCOME }.map { it.baseAmount }.sumMoney()
+        val incomeSoFar = thisMonth.filter { it.effectiveKind() == TransactionKind.INCOME }.map { it.ownBaseAmount() }.sumMoney()
         val daysElapsed = today.dayOfMonth
         val daysLeft = month.lengthOfMonth() - daysElapsed
 

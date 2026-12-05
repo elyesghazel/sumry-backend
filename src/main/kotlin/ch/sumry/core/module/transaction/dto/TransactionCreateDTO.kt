@@ -18,4 +18,19 @@ data class TransactionCreateDTO(
 
     val userAccountId: String,
 
+    /** Someone pays (part of) this expense back; booked in the same DB transaction. */
+    val repay: RepayDTO? = null,
+
+    /**
+     * Without [repay], an active receivable rule matching the description marks its share as
+     * expected back. False skips that (the import decides per row itself).
+     */
+    val applyRepayRules: Boolean? = null,
+)
+
+data class RepayDTO(
+    val person: String,
+    /** Either amount or share (0 < share ≤ 1); neither = the whole amount. */
+    val amount: BigDecimal? = null,
+    val share: BigDecimal? = null,
 )
