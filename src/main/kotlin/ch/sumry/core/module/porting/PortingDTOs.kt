@@ -16,7 +16,43 @@ data class ImportPreviewRequest(
     val fileBase64: String? = null,
     /** The file's name; only used as a hint when the content does not say what it is. */
     val fileName: String? = null,
+    /** The bank balance today, as the user read it in the banking app; compared with Sumry's. */
+    val currentBalance: BigDecimal? = null,
 )
+
+data class MoneyAmount(val amount: BigDecimal, val currency: String)
+
+/** A receivable a rule suggests for a new expense row. */
+data class RepaySuggestion(val person: String, val amount: BigDecimal, val ruleId: UUID? = null)
+
+/** Open receivables an incoming row probably pays back. */
+data class SettleSuggestion(val receivableIds: List<UUID>, val person: String, val total: BigDecimal, val label: String)
+
+data class UnreadRowDTO(val line: Int, val reason: String, val text: String)
+
+data class BalanceCheckDTO(
+    val opening: BigDecimal,
+    val credits: BigDecimal,
+    val debits: BigDecimal,
+    val computedClosing: BigDecimal,
+    val closing: BigDecimal?,
+    /** computedClosing - closing; 0 when the rows add up. */
+    val diff: BigDecimal?,
+    val ok: Boolean?,
+)
+
+data class CurrentBalanceDTO(
+    val bankBalance: BigDecimal,
+    val sumryBalance: BigDecimal,
+    /** bankBalance - sumryBalance */
+    val gap: BigDecimal,
+    /** Net of the rows that are not logged yet. */
+    val newRowsNet: BigDecimal,
+    /** gap - newRowsNet: what is still missing after this statement (newer bookings, cash, typos). */
+    val unexplained: BigDecimal,
+)
+
+data class ImportCountsDTO(val logged: Int, val probable: Int, val new: Int, val unread: Int)
 
 data class ImportRowDTO(
     val line: Int,
@@ -40,6 +76,20 @@ data class ImportRowDTO(
     val matchNote: String? = null,
     /** The bank's booking day when [date] is the earlier purchase day from the text. */
     val bookingDate: LocalDate? = null,
+    /** logged (green) | probable (yellow, confirm) | new (red) */
+    val status: String = "new",
+    /** Why a match is only probable, or what looks wrong with the row. */
+    val reason: String? = null,
+    /** Rows of one summed or netted match share this id. */
+    val group: String? = null,
+    /** Bank minus logged amount for a probable match whose amounts differ. */
+    val diff: BigDecimal? = null,
+    val original: MoneyAmount? = null,
+    val fee: BigDecimal? = null,
+    val merchant: String? = null,
+    val warning: String? = null,
+    val repay: RepaySuggestion? = null,
+    val settle: SettleSuggestion? = null,
 )
 
 data class ImportPreviewDTO(
@@ -63,6 +113,10 @@ data class ImportPreviewDTO(
     val balanceOk: Boolean? = null,
     /** Whether POST /api/import/check (Claude) is configured on this server and allowed for this user. */
     val aiCheckAvailable: Boolean = false,
+    val unread: List<UnreadRowDTO> = emptyList(),
+    val balance: BalanceCheckDTO? = null,
+    val current: CurrentBalanceDTO? = null,
+    val counts: ImportCountsDTO? = null,
 )
 
 data class ImportCommitRow(
@@ -72,7 +126,19 @@ data class ImportCommitRow(
     val amount: BigDecimal,
     val kind: TransactionKind,
     val categoryLabel: String?,
+    /** Appended to the description ("USD 21.62 + fee 0.28"). */
+    val note: String? = null,
+    /** Someone pays (part of) this expense back. */
+    val repay: RepayRequest? = null,
+    /** This incoming row pays these receivables back. */
+    val settle: SettleRequest? = null,
 )
+
+data class RepayRequest(val person: String, val amount: BigDecimal? = null)
+data class SettleRequest(val receivableIds: List<UUID>)
+
+/** A confirmed probable match: set the logged entry to the amount the bank booked. */
+data class ImportAdjust(val entryId: UUID, val amount: BigDecimal)
 
 data class ImportCommitRequest(
     val accountId: UUID,
@@ -80,6 +146,7 @@ data class ImportCommitRequest(
     /** Used for rows that arrive without a category. */
     val defaultExpenseCategory: String? = null,
     val defaultIncomeCategory: String? = null,
+    val adjust: List<ImportAdjust> = emptyList(),
 )
 
 data class ImportSkipped(val line: Int, val reason: String)
@@ -88,6 +155,8 @@ data class ImportCommitDTO(
     val booked: Int,
     val skipped: List<ImportSkipped>,
     val transactions: List<TransactionResponseDTO>,
+    /** Logged entries set to the bank's amount (confirmed probable matches). */
+    val adjusted: Int = 0,
 )
 
 data class ImportCheckRow(

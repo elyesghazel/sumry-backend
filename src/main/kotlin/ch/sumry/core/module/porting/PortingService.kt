@@ -14,6 +14,7 @@ import ch.sumry.core.types.TransactionKind
 import ch.sumry.core.types.orZero
 import org.springframework.http.HttpStatus
 import org.springframework.stereotype.Service
+import java.math.BigDecimal
 import java.security.Principal
 import java.time.LocalDate
 import java.time.ZoneId
@@ -27,7 +28,9 @@ class PortingService(
     private val categories: CategoryRepository,
     private val rules: RuleService,
     private val checker: ImportChecker,
+    private val receivablesProvider: org.springframework.beans.factory.ObjectProvider<ImportReceivables>,
 ) {
+    private val receivables: ImportReceivables? get() = receivablesProvider.ifAvailable
     private val zone: ZoneId = ZoneId.systemDefault()
 
     // ----------------------------------------------------------------- import
@@ -61,14 +64,21 @@ class PortingService(
             }
         val matches = ImportMatcher.match(parsed.rows, entries)
         val ruleSet = rules.list(principal)
+        val hooks = receivables
+        val settleTaken = HashSet<UUID>()
 
         val rows = parsed.rows.mapIndexed { i, r ->
             val m = matches[i]
             val suggestion = ruleSet.firstOrNull { rule ->
                 rule.isActive && (rule.accountId == null || rule.accountId == account.id) &&
                     rule.categoryType == (if (r.kind == TransactionKind.INCOME) "INCOME" else "EXPENSE") &&
-                    rule.matchType.matches(rule.pattern, r.description)
+                    (rule.matchType.matches(rule.pattern, r.description) || rule.matchType.matches(rule.pattern, r.rawDescription))
             }?.categoryLabel
+            val status = m?.kind?.status ?: "new"
+            val incoming = r.kind == TransactionKind.INCOME || r.kind == TransactionKind.TRANSFER_IN
+            val repay = if (status == "new" && !incoming) runCatching { hooks?.repayFor(userId, r.description, r.rawDescription, r.amount) }.getOrNull() else null
+            val settle = if (status == "new" && incoming) runCatching { hooks?.settleFor(userId, r.amount, r.date, r.rawDescription, settleTaken) }.getOrNull()
+                ?.also { settleTaken += it.receivableIds } else null
             ImportRowDTO(
                 line = r.line,
                 date = r.date,
@@ -85,10 +95,47 @@ class PortingService(
                 matchKind = m?.kind?.name?.lowercase()?.replace('_', '-'),
                 matchNote = m?.note,
                 bookingDate = r.bookingDate,
+                status = status,
+                reason = m?.reason ?: r.warning,
+                group = m?.group,
+                diff = m?.diff,
+                original = r.originalAmount?.let { MoneyAmount(it, r.originalCurrency ?: account.currency) },
+                fee = r.fee,
+                merchant = r.merchant,
+                warning = r.warning,
+                repay = repay,
+                settle = settle,
             )
         }
         val closing = parsed.closingBalance ?: parsed.rows.maxByOrNull { it.date }?.balanceAfter
         val computed = ImportMatcher.computedClosing(parsed.openingBalance, parsed.rows)
+        val credits = parsed.rows.filter { it.kind == TransactionKind.INCOME || it.kind == TransactionKind.TRANSFER_IN }
+            .fold(BigDecimal.ZERO) { s, r -> s + r.amount }
+        val debits = parsed.rows.filter { it.kind == TransactionKind.EXPENSE || it.kind == TransactionKind.TRANSFER_OUT }
+            .fold(BigDecimal.ZERO) { s, r -> s + r.amount }
+        val balance = if (parsed.openingBalance != null && computed != null) BalanceCheckDTO(
+            opening = parsed.openingBalance,
+            credits = credits,
+            debits = debits,
+            computedClosing = computed,
+            closing = closing,
+            diff = closing?.let { computed - it },
+            ok = closing?.let { computed.compareTo(it) == 0 },
+        ) else null
+        val current = req.currentBalance?.let { bank ->
+            val sumry = account.currentBalance.orZero()
+            val newNet = rows.filter { it.status == "new" }.fold(BigDecimal.ZERO) { s, r ->
+                if (r.kind == TransactionKind.INCOME || r.kind == TransactionKind.TRANSFER_IN) s + r.amount else s - r.amount
+            }
+            // A probable match whose amount differs moves the balance by its difference once confirmed;
+            // a summed or netted group counts its difference once.
+            val diffs = rows.filter { it.status == "probable" && it.diff != null }.distinctBy { it.group ?: "l${it.line}" }
+                .fold(BigDecimal.ZERO) { s, r ->
+                    if (r.kind == TransactionKind.INCOME || r.kind == TransactionKind.TRANSFER_IN) s + r.diff!! else s - r.diff!!
+                }
+            val gap = bank - sumry
+            CurrentBalanceDTO(bank, sumry, gap, newNet + diffs, gap - newNet - diffs)
+        }
         return ImportPreviewDTO(
             format = parsed.format,
             accountId = account.id!!,
@@ -105,6 +152,15 @@ class PortingService(
             computedClosingBalance = computed,
             balanceOk = if (computed != null && closing != null) computed.compareTo(closing) == 0 else null,
             aiCheckAvailable = checker.enabledFor(userId),
+            unread = parsed.unread.map { UnreadRowDTO(it.line, it.reason, it.text) },
+            balance = balance,
+            current = current,
+            counts = ImportCountsDTO(
+                logged = rows.count { it.status == "logged" },
+                probable = rows.count { it.status == "probable" },
+                new = rows.count { it.status == "new" },
+                unread = parsed.unread.size,
+            ),
         )
     }
 
@@ -115,6 +171,22 @@ class PortingService(
         val byLabel = categories.findAll().filter { it.user?.id == userId && it.isActive != false }.associateBy { it.label }
         val booked = ArrayList<TransactionResponseDTO>()
         val skipped = ArrayList<ImportSkipped>()
+        var adjusted = 0
+        for (a in req.adjust) {
+            if (a.amount.signum() <= 0) { skipped += ImportSkipped(0, "adjust ${a.entryId}: amount must be positive"); continue }
+            try {
+                val tx = transactions.findById(a.entryId).orElse(null)
+                if (tx == null || tx.userAccount?.id != account.id) { skipped += ImportSkipped(0, "adjust ${a.entryId}: not an entry of this account"); continue }
+                if (tx.transferGroupId != null) {
+                    transactionService.updateTransfer(tx.transferGroupId!!, ch.sumry.core.module.transaction.dto.TransferUpdateDTO(amount = a.amount), principal)
+                } else {
+                    transactionService.update(a.entryId, ch.sumry.core.module.transaction.dto.TransactionUpdateDTO(amount = a.amount), principal)
+                }
+                adjusted++
+            } catch (ex: RequestException) {
+                skipped += ImportSkipped(0, "adjust ${a.entryId}: ${ex.message}")
+            }
+        }
         for (row in req.rows.sortedBy { it.date }) {
             val label = row.categoryLabel?.takeIf { it.isNotBlank() }
                 ?: if (row.kind == TransactionKind.INCOME) req.defaultIncomeCategory else req.defaultExpenseCategory
@@ -125,22 +197,35 @@ class PortingService(
                 skipped += ImportSkipped(row.line, "'$label' is an ${category.categoryType} category but the row is $wanted"); continue
             }
             if (row.amount.signum() <= 0) { skipped += ImportSkipped(row.line, "amount must be positive"); continue }
+            val description = listOfNotNull(row.description?.trim()?.takeIf { it.isNotEmpty() }, row.note?.trim()?.takeIf { it.isNotEmpty() })
+                .joinToString(" · ").take(255).ifEmpty { null }
             try {
-                booked += transactionService.logTransaction(
+                val tx = transactionService.logTransaction(
                     TransactionCreateDTO(
                         amount = row.amount,
-                        description = row.description?.trim()?.takeIf { it.isNotEmpty() },
+                        description = description,
                         categoryLabel = label,
                         date = Date.from(row.date.atTime(12, 0).atZone(zone).toInstant()),
                         userAccountId = account.id.toString(),
                     ),
                     principal,
                 )
+                booked += tx
+                val id = tx.id
+                val hooks = receivables
+                if (hooks != null && id != null) {
+                    try {
+                        row.repay?.takeIf { it.person.isNotBlank() }?.let { hooks.createReceivable(userId, id, it.person.trim(), it.amount) }
+                        row.settle?.takeIf { it.receivableIds.isNotEmpty() }?.let { hooks.settle(userId, id, it.receivableIds) }
+                    } catch (ex: RequestException) {
+                        skipped += ImportSkipped(row.line, "booked, but the repayment link failed: ${ex.message}")
+                    }
+                }
             } catch (ex: RequestException) {
                 skipped += ImportSkipped(row.line, ex.message)
             }
         }
-        return ImportCommitDTO(booked.size, skipped, booked)
+        return ImportCommitDTO(booked.size, skipped, booked, adjusted)
     }
 
     // ----------------------------------------------------------------- export
