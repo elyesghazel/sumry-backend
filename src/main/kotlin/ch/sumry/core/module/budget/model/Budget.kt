@@ -6,6 +6,7 @@ import ch.sumry.core.types.BudgetType
 import ch.sumry.core.types.Money
 import jakarta.persistence.*
 import java.math.BigDecimal
+import java.time.LocalDate
 import java.util.*
 
 @Entity
@@ -40,6 +41,10 @@ class Budget(
 
     @Column(name = "created_at", nullable = false, updatable = false)
     var createdAt: Date = Date(),
+
+    /** When rollover was last switched on; carry starts with the period containing it. Null while off. */
+    @Column(name = "rollover_since")
+    var rolloverSince: LocalDate? = null,
 ) {
     constructor(maxAmount: BigDecimal, category: Category, user: User) : this(
         null,

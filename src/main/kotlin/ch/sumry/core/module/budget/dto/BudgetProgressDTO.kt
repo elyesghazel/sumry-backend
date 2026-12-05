@@ -7,11 +7,12 @@ import java.util.*
 
 data class BudgetProgressDTO(
     val categoryLabel: String,
-    /** The configured limit for one period. */
+    /** The limit of the shown period (from the limit history; today's limit for the current one). */
     val limitAmount: BigDecimal,
     val spentAmount: BigDecimal,
     /** Against the effective limit, so rollover is already accounted for. */
     val remaining: BigDecimal,
+    /** spent / effective limit × 100, not capped: 143.0 means 43 % over. */
     val percentage: Double,
 
     val budgetId: UUID,
@@ -29,4 +30,7 @@ data class BudgetProgressDTO(
     val pace: String,
     /** How much can still go per remaining day to land exactly on the limit. */
     val perDayLeft: BigDecimal,
+    /** How far spending is past the effective limit; 0 when within. */
+    val overBy: BigDecimal = BigDecimal.ZERO,
+    val rolloverSince: LocalDate? = null,
 )
