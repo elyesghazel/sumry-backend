@@ -2,6 +2,9 @@ package ch.sumry.core.module.porting
 
 import ch.sumry.core.module.porting.PfLayout.booking
 import ch.sumry.core.module.porting.PfLayout.header
+import ch.sumry.core.module.receivable.dto.ReceivableRuleCreateDTO
+import ch.sumry.core.module.receivable.service.ReceivableService
+import ch.sumry.core.module.rule.model.MatchType
 import ch.sumry.core.support.DatabaseIntegrationTest
 import ch.sumry.core.types.TransactionKind
 import org.junit.jupiter.api.Test
@@ -21,6 +24,7 @@ import kotlin.test.assertTrue
 class ImportPreviewIntegrationTest : DatabaseIntegrationTest() {
 
     @Autowired lateinit var porting: PortingService
+    @Autowired lateinit var receivables: ReceivableService
 
     private fun api(token: String, path: String, json: String): String = mockMvc.perform(
         post(path).header("Authorization", "Bearer $token").contentType(MediaType.APPLICATION_JSON).content(json),
@@ -105,5 +109,64 @@ class ImportPreviewIntegrationTest : DatabaseIntegrationTest() {
         assertEquals(0, BigDecimal("33.80").compareTo(jdbc.queryForObject("SELECT amount FROM transactions WHERE id = ?", BigDecimal::class.java, UUID.fromString(shopify))))
         // 459.85 - 0.05 - 15.00 = 444.80, the statement's closing balance.
         assertEquals(0, BigDecimal("444.80").compareTo(jdbc.queryForObject("SELECT current_balance FROM user_accounts WHERE id = ?", BigDecimal::class.java, UUID.fromString(account))))
+    }
+
+    private fun pdf(vararg rows: Triple<String, List<String>, Pair<String?, String?>>, opening: String, closing: String): String =
+        Base64.getEncoder().encodeToString(SyntheticPdf().page {
+            text(40f, 150f, "Kontoauszug 01.11.2026 - 30.11.2026")
+            header(200f)
+            text(PfLayout.DATE, 215f, "31.10.26"); text(PfLayout.TEXT, 215f, "Kontostand"); right(PfLayout.BALANCE, 215f, opening)
+            var y = 232f
+            var bal = BigDecimal(opening)
+            for ((day, lines, amt) in rows) {
+                bal = bal + (amt.first?.let { BigDecimal(it) } ?: BigDecimal.ZERO) - (amt.second?.let { BigDecimal(it) } ?: BigDecimal.ZERO)
+                y = booking(y, day, lines, credit = amt.first, debit = amt.second, balance = bal.toPlainString())
+            }
+            text(PfLayout.DATE, y, "30.11.26"); text(PfLayout.TEXT, y, "Kontostand"); right(PfLayout.BALANCE, y, closing)
+        }.bytes())
+
+    @Test
+    fun `import suggests repayments from rules, books them and settles them with a later incoming row`() {
+        val userId = createUser("repay@example.com", "password-123")
+        val token = login("repay@example.com", "password-123")
+        api(token, "/api/category/", """{"label":"Shopping","categoryType":"EXPENSE"}""")
+        api(token, "/api/category/", """{"label":"Family","categoryType":"INCOME"}""")
+        val account = UUID.fromString(idOf(api(token, "/api/users/accounts", """{"accountName":"PostFinance","currentBalance":500,"currency":"CHF"}""")))
+        receivables.createRule(userId, ReceivableRuleCreateDTO("ALAA ISMAIL", MatchType.CONTAINS, "Mama", BigDecimal("0.5")))
+        val principal = Principal { userId.toString() }
+
+        // 1. An expense the rule covers: the preview suggests Mama pays half, the commit books it.
+        val first = porting.preview(ImportPreviewRequest(account, "auto", fileBase64 = pdf(
+            Triple("17.11.26", listOf("TWINT KAUF/DIENSTLEISTUNG", "VOM 17.11.2026", "ALAA ISMAIL"), null to "47.00"),
+            opening = "500.00", closing = "453.00"), fileName = "a.pdf"), principal)
+        val row = first.rows.single()
+        val repay = assertNotNull(row.repay)
+        assertEquals("Mama", repay.person)
+        assertEquals(0, BigDecimal("23.50").compareTo(repay.amount))
+        val booked = porting.commit(ImportCommitRequest(account, listOf(ImportCommitRow(
+            row.line, row.date, row.description, row.amount, row.kind, "Shopping", repay = RepayRequest("Mama", repay.amount),
+        ))), principal)
+        assertEquals(1, booked.booked, booked.skipped.toString())
+        val open = receivables.list(userId, "open")
+        assertEquals(1, open.items.size, "one receivable, not a second one from the rule")
+        assertEquals(0, BigDecimal("23.50").compareTo(open.totalOpen))
+        assertEquals(0, BigDecimal("23.50").compareTo(
+            jdbc.queryForObject("SELECT own_base_amount FROM transactions WHERE id = ?", BigDecimal::class.java, booked.transactions[0].id)))
+
+        // 2. Mama's TWINT: the preview offers to settle it, the commit does.
+        val second = porting.preview(ImportPreviewRequest(account, "auto", fileBase64 = pdf(
+            Triple("20.11.26", listOf("TWINT GELD EMPFANGEN VOM", "20.11.2026", "VON +41 79 000 00 00 MUSTER ANNA"), "23.50" to null),
+            opening = "453.00", closing = "476.50"), fileName = "b.pdf"), principal)
+        val incoming = second.rows.single()
+        val settle = assertNotNull(incoming.settle)
+        assertEquals(listOf(open.items[0].id), settle.receivableIds)
+        val paid = porting.commit(ImportCommitRequest(account, listOf(ImportCommitRow(
+            incoming.line, incoming.date, incoming.description, incoming.amount, incoming.kind, "Family",
+            settle = SettleRequest(settle.receivableIds),
+        ))), principal)
+        assertEquals(1, paid.booked, paid.skipped.toString())
+        assertTrue(paid.skipped.isEmpty(), paid.skipped.toString())
+        assertEquals(0, BigDecimal.ZERO.compareTo(receivables.list(userId, "open").totalOpen))
+        assertEquals(0, BigDecimal("476.50").compareTo(jdbc.queryForObject("SELECT current_balance FROM user_accounts WHERE id = ?", BigDecimal::class.java, account)))
     }
 }

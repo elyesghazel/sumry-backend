@@ -3,6 +3,7 @@ package ch.sumry.core.module.porting
 import ch.sumry.core.exception.RequestException
 import ch.sumry.core.module.category.repo.CategoryRepository
 import ch.sumry.core.module.rule.service.RuleService
+import ch.sumry.core.module.transaction.dto.RepayDTO
 import ch.sumry.core.module.transaction.dto.TransactionCreateDTO
 import ch.sumry.core.module.transaction.dto.TransactionResponseDTO
 import ch.sumry.core.module.transaction.model.Transaction
@@ -207,6 +208,9 @@ class PortingService(
                         categoryLabel = label,
                         date = Date.from(row.date.atTime(12, 0).atZone(zone).toInstant()),
                         userAccountId = account.id.toString(),
+                        // Rule suggestions were shown in the preview; the client sends the ones it keeps.
+                        repay = row.repay?.takeIf { it.person.isNotBlank() }?.let { RepayDTO(it.person.trim(), it.amount) },
+                        applyRepayRules = false,
                     ),
                     principal,
                 )
@@ -215,7 +219,6 @@ class PortingService(
                 val hooks = receivables
                 if (hooks != null && id != null) {
                     try {
-                        row.repay?.takeIf { it.person.isNotBlank() }?.let { hooks.createReceivable(userId, id, it.person.trim(), it.amount) }
                         row.settle?.takeIf { it.receivableIds.isNotEmpty() }?.let { hooks.settle(userId, id, it.receivableIds) }
                     } catch (ex: RequestException) {
                         skipped += ImportSkipped(row.line, "booked, but the repayment link failed: ${ex.message}")
