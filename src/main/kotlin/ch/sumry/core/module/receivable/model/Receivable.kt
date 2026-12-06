@@ -68,6 +68,10 @@ class ReceivableSettlement(
     @Column(length = 500)
     var note: String? = null,
 
+    /** [transaction] was booked by the settle itself (Mark paid with a deposit account). */
+    @Column(nullable = false)
+    var booked: Boolean = false,
+
     @Column(name = "created_at", nullable = false, updatable = false)
     var createdAt: Date = Date(),
 )

@@ -27,12 +27,28 @@ data class SettleAllocationDTO(
 )
 
 data class SettleDTO(
-    /** The incoming transaction that brought the money back; null = settled outside Sumry. */
+    /**
+     * The incoming transaction that brought the money back. Null with [deposit] = book that
+     * money now; null without it = forgiven or settled outside Sumry, nothing is booked.
+     */
     val transactionId: UUID? = null,
     val allocations: List<SettleAllocationDTO> = emptyList(),
     val note: String? = null,
     /** Only used without [transactionId]; defaults to today. With one, its booking date is used. */
     val date: LocalDate? = null,
+    /** Books the money as an INCOME transaction and settles against it, in one DB transaction. */
+    val deposit: SettleDepositDTO? = null,
+)
+
+/** Where repaid money arrived, when it is not booked yet: the settle books it. */
+data class SettleDepositDTO(
+    val accountId: UUID,
+    /** An active INCOME category; default = the one the last booked repayment used, else a "Rückzahlung"-like one. */
+    val categoryLabel: String? = null,
+    /** Default: [SettleDTO.date], else today (Europe/Zurich). */
+    val date: LocalDate? = null,
+    /** Default: "<person> - <expense description>" for one receivable, else "Repayment from <person>". */
+    val description: String? = null,
 )
 
 data class ReceivableTransactionDTO(
@@ -52,6 +68,11 @@ data class SettlementDTO(
     val amount: BigDecimal,
     val date: LocalDate,
     val note: String?,
+    /** True when the settle booked [transactionId] itself; undoing the settlement removes that money again. */
+    val booked: Boolean = false,
+    /** The incoming transaction's account and category; null without one. */
+    val accountName: String? = null,
+    val categoryLabel: String? = null,
 )
 
 data class ReceivableDTO(

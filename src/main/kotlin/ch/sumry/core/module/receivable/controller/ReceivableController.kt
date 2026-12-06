@@ -1,6 +1,7 @@
 package ch.sumry.core.module.receivable.controller
 
 import ch.sumry.core.module.receivable.dto.*
+import ch.sumry.core.module.receivable.service.ReceivableBookingService
 import ch.sumry.core.module.receivable.service.ReceivableService
 import org.springframework.http.HttpStatus
 import org.springframework.http.ResponseEntity
@@ -10,7 +11,10 @@ import java.util.*
 
 @RestController
 @RequestMapping("/api/receivables")
-class ReceivableController(private val service: ReceivableService) {
+class ReceivableController(
+    private val service: ReceivableService,
+    private val booking: ReceivableBookingService,
+) {
 
     private fun user(principal: Principal): UUID = UUID.fromString(principal.name)
 
@@ -34,13 +38,13 @@ class ReceivableController(private val service: ReceivableService) {
         return ResponseEntity.noContent().build()
     }
 
-    /** Returns the receivables the payback touched. */
+    /** Returns the receivables the payback touched. With a deposit, books the money first. */
     @PostMapping("/settle")
-    fun settle(@RequestBody dto: SettleDTO, principal: Principal): List<ReceivableDTO> = service.settle(user(principal), dto)
+    fun settle(@RequestBody dto: SettleDTO, principal: Principal): List<ReceivableDTO> = booking.settle(user(principal), dto)
 
     @DeleteMapping("/settlements/{id}")
     fun deleteSettlement(@PathVariable id: UUID, principal: Principal): ResponseEntity<Unit> {
-        service.deleteSettlement(user(principal), id)
+        booking.deleteSettlement(user(principal), id)
         return ResponseEntity.noContent().build()
     }
 

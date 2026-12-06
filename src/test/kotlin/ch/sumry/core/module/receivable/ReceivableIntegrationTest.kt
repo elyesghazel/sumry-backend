@@ -226,6 +226,179 @@ class ReceivableIntegrationTest : DatabaseIntegrationTest() {
         assertEquals(setOf("Levin"), list.get("items").map { it.get("person").asText() }.toSet())
     }
 
+    // ------------------------------------------------- settling with a deposit
+
+    private fun settleInto(vararg allocations: Pair<UUID, String?>, into: UUID, extra: Map<String, Any?> = emptyMap(), top: Map<String, Any?> = emptyMap()) =
+        me.call("POST", "/api/receivables/settle", mapOf(
+            "allocations" to allocations.map { (id, amount) -> mapOf("receivableId" to id, "amount" to amount?.let { BigDecimal(it) }) },
+            "deposit" to mapOf("accountId" to into) + extra,
+        ) + top)
+
+    private fun incomeRows() = me.json(me.call("GET", "/api/transactions/search?kind=INCOME")).get("items")
+
+    @Test
+    fun `mark paid into an account books the money as non-income and raises the balance`() {
+        me.category("Rückzahlung", "INCOME")
+        val part = me.book("146.00", "Groceries", account, "Moto part", extra = repay("Levin"))
+        assertEquals(d("854.00"), me.balance(account))
+        val rId = part.get("receivables")[0].uuid()
+
+        val result = settleInto(rId to null, into = account)
+        assertEquals(200, me.status(result))
+        val r = me.json(result)[0]
+        assertEquals("SETTLED", r.get("status").asText())
+        val s = r.get("settlements")[0]
+        assertTrue(s.get("booked").asBoolean())
+        assertEquals("Rückzahlung", s.get("categoryLabel").asText())
+        assertEquals("PostFinance", s.get("accountName").asText())
+        assertEquals(LocalDate.now(java.time.ZoneId.of("Europe/Zurich")).toString(), s.get("date").asText())
+
+        // Balance back to where it was before the expense: the money is in the account again.
+        assertEquals(d("1000.00"), me.balance(account))
+        val income = incomeRows()
+        assertEquals(1, income.size())
+        assertEquals(s.uuid("transactionId"), income[0].uuid())
+        assertEquals(d("146.00"), income[0].money("amount"))
+        assertEquals(d("146.00"), income[0].money("repayment"))
+        assertEquals(d("0.00"), income[0].money("ownAmount"))
+        assertEquals("Levin - Moto part", income[0].get("description").asText())
+        assertEquals("Rückzahlung", income[0].get("categoryLabel").asText())
+        // Neither income nor spending in the statistics.
+        val statement = statements.statement(principal(me), YearMonth.now())
+        assertEquals(d("0.00"), statement.income)
+        assertEquals(d("0.00"), statement.expense)
+        assertEquals(d("0.00"), me.json(me.call("GET", "/api/receivables")).money("totalOpen"))
+        // No alias is learnt from our own booking note.
+        assertTrue(me.json(me.call("GET", "/api/receivables/people"))[0].get("aliases").isEmpty)
+    }
+
+    @Test
+    fun `a partial deposit books only that amount and leaves the rest open`() {
+        me.category("Rückzahlung", "INCOME")
+        val rId = me.book("146.00", "Groceries", account, "Part", extra = repay("Levin")).get("receivables")[0].uuid()
+        val r = me.json(settleInto(rId to "100", into = account, extra = mapOf("date" to "2026-11-30", "description" to "TWINT Levin")))[0]
+        assertEquals(d("46.00"), r.money("open"))
+        assertEquals("OPEN", r.get("status").asText())
+        assertEquals("2026-11-30", r.get("settlements")[0].get("date").asText())
+        assertEquals(d("954.00"), me.balance(account))
+        val income = incomeRows()[0]
+        assertEquals(d("100.00"), income.money("amount"))
+        assertEquals(d("0.00"), income.money("ownAmount"))
+        assertEquals("TWINT Levin", income.get("description").asText())
+        assertTrue(income.get("date").asText().startsWith("2026-11-30"), income.get("date").asText())
+    }
+
+    @Test
+    fun `all paid books one income for several receivables`() {
+        me.category("Rückzahlung", "INCOME")
+        val a = me.book("20.00", "Groceries", account, "a", extra = repay("Mama")).get("receivables")[0].uuid()
+        val b = me.book("30.00", "Groceries", account, "b", extra = repay("Mama")).get("receivables")[0].uuid()
+        val settled = me.json(settleInto(a to null, b to null, into = account))
+        assertEquals(2, settled.size())
+        val income = incomeRows()
+        assertEquals(1, income.size())
+        assertEquals(d("50.00"), income[0].money("amount"))
+        assertEquals(d("0.00"), income[0].money("ownAmount"))
+        assertEquals("Repayment from Mama", income[0].get("description").asText())
+        assertEquals(d("1000.00"), me.balance(account))
+
+        // Undoing one of the two takes only its part back out.
+        val sA = settled.first { it.uuid() == a }.get("settlements")[0].uuid()
+        assertEquals(204, me.status(me.call("DELETE", "/api/receivables/settlements/$sA")))
+        val left = incomeRows()
+        assertEquals(1, left.size())
+        assertEquals(d("30.00"), left[0].money("amount"))
+        assertEquals(d("30.00"), left[0].money("repayment"))
+        assertEquals(d("980.00"), me.balance(account))
+        assertEquals(d("20.00"), me.json(me.call("GET", "/api/receivables")).money("totalOpen"))
+    }
+
+    @Test
+    fun `undoing a booked settlement deletes the income and restores the balance`() {
+        me.category("Rückzahlung", "INCOME")
+        val rId = me.book("146.00", "Groceries", account, "Part", extra = repay("Levin")).get("receivables")[0].uuid()
+        val s = me.json(settleInto(rId to null, into = account))[0].get("settlements")[0]
+        assertEquals(d("1000.00"), me.balance(account))
+
+        assertEquals(204, me.status(me.call("DELETE", "/api/receivables/settlements/${s.uuid()}")))
+        assertEquals(0, incomeRows().size())
+        assertEquals(0, count("SELECT count(*) FROM transactions WHERE id = '${s.uuid("transactionId")}'"))
+        assertEquals(d("854.00"), me.balance(account))
+        assertEquals(d("146.00"), me.json(me.call("GET", "/api/receivables")).money("totalOpen"))
+    }
+
+    @Test
+    fun `deleting the booked income directly reopens the receivable`() {
+        me.category("Rückzahlung", "INCOME")
+        val rId = me.book("146.00", "Groceries", account, "Part", extra = repay("Levin")).get("receivables")[0].uuid()
+        val txId = me.json(settleInto(rId to null, into = account))[0].get("settlements")[0].uuid("transactionId")
+        assertEquals(204, me.status(me.call("DELETE", "/api/transactions/$txId")))
+        assertEquals(d("854.00"), me.balance(account))
+        assertEquals(d("146.00"), me.json(me.call("GET", "/api/receivables")).money("totalOpen"))
+        assertEquals(0, count("SELECT count(*) FROM receivable_settlements"))
+    }
+
+    @Test
+    fun `without a deposit nothing is booked, as before`() {
+        val rId = me.book("146.00", "Groceries", account, "Part", extra = repay("Levin")).get("receivables")[0].uuid()
+        val r = me.json(me.call("POST", "/api/receivables/settle", mapOf("allocations" to listOf(mapOf("receivableId" to rId)))))[0]
+        assertEquals("SETTLED", r.get("status").asText())
+        assertFalse(r.get("settlements")[0].get("booked").asBoolean())
+        assertEquals(0, incomeRows().size())
+        assertEquals(d("854.00"), me.balance(account))
+    }
+
+    @Test
+    fun `the deposit category defaults to the last repayment's, then a repayment-like one, else asks`() {
+        val r1 = me.book("10.00", "Groceries", account, "a", extra = repay("Levin")).get("receivables")[0].uuid()
+        val r2 = me.book("10.00", "Groceries", account, "b", extra = repay("Levin")).get("receivables")[0].uuid()
+        val r3 = me.book("10.00", "Groceries", account, "c", extra = repay("Levin")).get("receivables")[0].uuid()
+        val before = me.balance(account)
+
+        // Only "Other income" exists: no default, the client must ask.
+        val refused = settleInto(r1 to null, into = account)
+        assertEquals(400, me.status(refused))
+        assertTrue(me.json(refused).toString().contains("category", ignoreCase = true))
+        assertEquals(before, me.balance(account), "a refused settle must book nothing")
+        assertEquals(0, incomeRows().size())
+
+        // An expense category is refused, an unknown one is 404.
+        assertEquals(400, me.status(settleInto(r1 to null, into = account, extra = mapOf("categoryLabel" to "Groceries"))))
+        assertEquals(404, me.status(settleInto(r1 to null, into = account, extra = mapOf("categoryLabel" to "Nope"))))
+
+        // A repayment-like income category is found by name; "Rückzahlung" beats "Familie".
+        me.category("Familie", "INCOME")
+        me.category("Rückzahlung Freunde", "INCOME")
+        assertEquals("Rückzahlung Freunde", me.json(settleInto(r1 to null, into = account))[0].get("settlements")[0].get("categoryLabel").asText())
+
+        // After an explicit pick, that pick is the default.
+        assertEquals("Other income", me.json(settleInto(r2 to null, into = account, extra = mapOf("categoryLabel" to "Other income")))[0]
+            .get("settlements")[0].get("categoryLabel").asText())
+        assertEquals("Other income", me.json(settleInto(r3 to null, into = account))[0].get("settlements")[0].get("categoryLabel").asText())
+        assertEquals(before + d("30.00"), me.balance(account))
+    }
+
+    @Test
+    fun `a deposit is refused with a transaction id, in another currency, or for too much`() {
+        me.category("Rückzahlung", "INCOME")
+        val rId = me.book("50.00", "Groceries", account, "Part", extra = repay("Levin")).get("receivables")[0].uuid()
+        val twint = me.book("50.00", "Rückzahlung", account, "TWINT Levin")
+        val before = me.balance(account)
+
+        assertEquals(400, me.status(settleInto(rId to null, into = account, top = mapOf("transactionId" to twint.uuid()))))
+        val euro = me.account(name = "Revolut EUR", balance = "0.00", currency = "EUR")
+        assertEquals(400, me.status(settleInto(rId to null, into = euro)))
+        assertEquals(409, me.status(settleInto(rId to "50.01", into = account)))
+        val bob = fixture("bob@example.com")
+        assertEquals(403, me.status(settleInto(rId to null, into = bob.account())))
+
+        assertEquals(before, me.balance(account))
+        assertEquals(d("0.00"), me.balance(euro))
+        assertEquals(1, incomeRows().size())
+        assertEquals(0, count("SELECT count(*) FROM receivable_settlements"))
+        assertEquals(d("50.00"), me.json(me.call("GET", "/api/receivables")).money("totalOpen"))
+    }
+
     // ------------------------------------------------------------ suggestions
 
     @Test

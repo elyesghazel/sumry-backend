@@ -209,38 +209,28 @@ class ReceivableService(
     /**
      * Records paybacks. With [SettleDTO.transactionId] the money came in on that transaction
      * (income or a transfer in) and that part of it stops counting as income; without it the
-     * receivable was settled outside Sumry.
+     * receivable was settled outside Sumry (forgiven, cash) and nothing is booked.
+     * A [SettleDTO.deposit] is booked by [ReceivableBookingService], never here.
      */
     @Transactional
     fun settle(userId: UUID, dto: SettleDTO): List<ReceivableDTO> {
-        if (dto.allocations.isEmpty()) throw RequestException(HttpStatus.BAD_REQUEST, "allocations must not be empty")
-        if (dto.allocations.map { it.receivableId }.toSet().size != dto.allocations.size) {
-            throw RequestException(HttpStatus.BAD_REQUEST, "Each receivable may appear only once in allocations")
-        }
+        if (dto.deposit != null) throw RequestException(HttpStatus.BAD_REQUEST, "A deposit must be booked through the booking service")
+        val planned = plan(userId, dto.allocations)
         val incoming = dto.transactionId?.let { ownedTransaction(it, userId) }
         if (incoming != null && incoming.effectiveKind() !in INCOMING) {
             throw RequestException(HttpStatus.BAD_REQUEST, "The paying transaction must be incoming (income or a transfer in), not ${incoming.effectiveKind()}")
         }
-        val planned = dto.allocations.map { a ->
-            val r = ownedReceivable(a.receivableId, userId)
-            val open = openOf(r)
-            if (open.signum() <= 0) throw RequestException(HttpStatus.CONFLICT, "The receivable from ${r.person} is already settled")
-            val value = a.amount?.money() ?: open
-            if (value.signum() <= 0) throw RequestException(HttpStatus.BAD_REQUEST, "amount must be positive")
-            if (value > open) {
-                throw RequestException(HttpStatus.CONFLICT, "Only ${fmt(open)} is open from ${r.person}; ${fmt(value)} is too much")
-            }
-            if (incoming != null && !incoming.currency.equals(r.transaction!!.currency, ignoreCase = true)) {
-                throw RequestException(
-                    HttpStatus.BAD_REQUEST,
-                    "The receivable is in ${r.transaction!!.currency} but the incoming transaction is in ${incoming.currency}",
-                )
-            }
-            r to value
-        }
         if (incoming != null) {
+            planned.forEach { p ->
+                if (!incoming.currency.equals(p.currency, ignoreCase = true)) {
+                    throw RequestException(
+                        HttpStatus.BAD_REQUEST,
+                        "The receivable is in ${p.currency} but the incoming transaction is in ${incoming.currency}",
+                    )
+                }
+            }
             val available = (incoming.amount.orZero() - incoming.repayment).money()
-            val asked = planned.map { it.second }.sumMoney()
+            val asked = planned.map { it.amount }.sumMoney()
             if (asked > available) {
                 throw RequestException(
                     HttpStatus.CONFLICT,
@@ -249,18 +239,71 @@ class ReceivableService(
             }
         }
         val date = incoming?.date?.let { localDate(it) } ?: dto.date ?: LocalDate.now()
-        val note = dto.note?.trim()?.takeIf { it.isNotEmpty() }?.take(500)
-        planned.forEach { (r, value) ->
-            settlements.save(ReceivableSettlement(receivable = r, transaction = incoming, amount = value, date = date, note = note))
+        return record(userId, planned, incoming, date, dto.note, booked = false)
+    }
+
+    /** One allocation checked against what is still open. */
+    class PlannedSettlement(val receivable: Receivable, val amount: BigDecimal) {
+        val currency: String get() = receivable.transaction!!.currency
+    }
+
+    /** Checks [allocations] (owned, open, not over-paid, each receivable once) and fills in default amounts. */
+    @Transactional(readOnly = true)
+    fun plan(userId: UUID, allocations: List<SettleAllocationDTO>): List<PlannedSettlement> {
+        if (allocations.isEmpty()) throw RequestException(HttpStatus.BAD_REQUEST, "allocations must not be empty")
+        if (allocations.map { it.receivableId }.toSet().size != allocations.size) {
+            throw RequestException(HttpStatus.BAD_REQUEST, "Each receivable may appear only once in allocations")
+        }
+        return allocations.map { a ->
+            val r = ownedReceivable(a.receivableId, userId)
+            val open = openOf(r)
+            if (open.signum() <= 0) throw RequestException(HttpStatus.CONFLICT, "The receivable from ${r.person} is already settled")
+            val value = a.amount?.money() ?: open
+            if (value.signum() <= 0) throw RequestException(HttpStatus.BAD_REQUEST, "amount must be positive")
+            if (value > open) {
+                throw RequestException(HttpStatus.CONFLICT, "Only ${fmt(open)} is open from ${r.person}; ${fmt(value)} is too much")
+            }
+            PlannedSettlement(r, value)
+        }
+    }
+
+    /**
+     * Settles [planned] against [incomingId], an income transaction the caller has just booked
+     * for exactly this money. The settlements are marked booked, and no payer alias is learnt
+     * (the note is ours, not the bank's).
+     */
+    @Transactional
+    fun settleBooked(userId: UUID, planned: List<PlannedSettlement>, incomingId: UUID, date: LocalDate, note: String?): List<ReceivableDTO> =
+        record(userId, planned, ownedTransaction(incomingId, userId), date, note, booked = true)
+
+    private fun record(
+        userId: UUID,
+        planned: List<PlannedSettlement>,
+        incoming: Transaction?,
+        date: LocalDate,
+        note: String?,
+        booked: Boolean,
+    ): List<ReceivableDTO> {
+        val text = note?.trim()?.takeIf { it.isNotEmpty() }?.take(500)
+        planned.forEach { p ->
+            settlements.save(ReceivableSettlement(receivable = p.receivable, transaction = incoming, amount = p.amount, date = date, note = text, booked = booked))
         }
         settlements.flush()
         incoming?.let {
             syncRepayment(it)
-            val people = planned.map { p -> p.first.personKey }.toSet()
-            if (people.size == 1) learnAlias(userId, people.single(), it.description)
+            val people = planned.map { p -> p.receivable.personKey }.toSet()
+            if (!booked && people.size == 1) learnAlias(userId, people.single(), it.description)
         }
-        return planned.map { toDto(it.first) }
+        return planned.map { toDto(it.receivable) }
     }
+
+    /** The newest income transaction that paid a receivable back, for the default repayment category. */
+    @Transactional(readOnly = true)
+    fun lastRepaymentIncome(userId: UUID): Transaction? =
+        settlements.findByReceivable_User_IdAndTransactionIsNotNull(userId)
+            .filter { it.transaction!!.effectiveKind() == TransactionKind.INCOME }
+            .maxWithOrNull(compareBy<ReceivableSettlement> { it.transaction!!.date }.thenBy { it.createdAt })
+            ?.transaction
 
     /** [settle] with each receivable's whole open amount — the import's "settle these with that row". */
     @Transactional
@@ -312,15 +355,23 @@ class ReceivableService(
         aliases.save(ReceivableAlias(user = users.getReferenceById(userId), personKey = key, alias = fragment, source = "AUTO"))
     }
 
-    /** Undoes one settlement: the receivable is open again, the money counts as income again. */
+    /** What [deleteSettlement] undid. */
+    data class UndoneSettlement(val transactionId: UUID?, val amount: BigDecimal, val booked: Boolean)
+
+    /**
+     * Undoes one settlement: the receivable is open again, the money counts as income again.
+     * A booked settlement's money is taken back out by [ReceivableBookingService].
+     */
     @Transactional
-    fun deleteSettlement(userId: UUID, id: UUID) {
+    fun deleteSettlement(userId: UUID, id: UUID): UndoneSettlement {
         val s = settlements.findById(id).orElseThrow { RequestException(HttpStatus.NOT_FOUND, "Settlement not found") }
         if (s.receivable?.user?.id != userId) throw RequestException(HttpStatus.FORBIDDEN, "Access denied")
         val tx = s.transaction
+        val undone = UndoneSettlement(tx?.id, s.amount.money(), s.booked)
         settlements.delete(s)
         settlements.flush()
         tx?.let { syncRepayment(it) }
+        return undone
     }
 
     // ----------------------------------------------------- transaction hooks
@@ -697,7 +748,17 @@ class ReceivableService(
                 currency = tx.currency,
             ),
             settlements = paid.sortedBy { it.createdAt }.map {
-                SettlementDTO(it.id!!, it.transaction?.id, it.amount.money(), it.date, it.note)
+                val incoming = it.transaction
+                SettlementDTO(
+                    id = it.id!!,
+                    transactionId = incoming?.id,
+                    amount = it.amount.money(),
+                    date = it.date,
+                    note = it.note,
+                    booked = it.booked,
+                    accountName = incoming?.userAccount?.accountName,
+                    categoryLabel = incoming?.category?.label,
+                )
             },
         )
     }

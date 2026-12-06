@@ -21,6 +21,7 @@ interface ReceivableRepository : JpaRepository<Receivable, UUID> {
 interface ReceivableSettlementRepository : JpaRepository<ReceivableSettlement, UUID> {
     fun findByReceivable_IdIn(receivableIds: Collection<UUID>): List<ReceivableSettlement>
     fun findByTransaction_Id(transactionId: UUID): List<ReceivableSettlement>
+    fun findByReceivable_User_IdAndTransactionIsNotNull(userId: UUID): List<ReceivableSettlement>
 
     @Query("SELECT COALESCE(SUM(s.amount), 0) FROM ReceivableSettlement s WHERE s.transaction.id = :transactionId")
     fun sumForTransaction(transactionId: UUID): BigDecimal
