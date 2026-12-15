@@ -38,6 +38,7 @@ class UserDeletionService(private val jdbc: JdbcTemplate) {
         )
         jdbc.update("DELETE FROM category_rules WHERE user_id = ?", userId)
         jdbc.update("DELETE FROM goals WHERE user_id = ?", userId)
+        jdbc.update("DELETE FROM subscription_dismissals WHERE user_id = ?", userId)
         jdbc.update("DELETE FROM planned_transactions WHERE user_id = ?", userId)
         jdbc.update("DELETE FROM user_budgets WHERE user_id = ?", userId)
         jdbc.update("DELETE FROM user_preferences WHERE user_id = ?", userId)

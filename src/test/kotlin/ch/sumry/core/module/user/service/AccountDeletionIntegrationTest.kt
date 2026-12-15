@@ -57,6 +57,10 @@ class AccountDeletionIntegrationTest : DatabaseIntegrationTest() {
             UUID.randomUUID(), userId, account,
         )
         jdbc.update(
+            "INSERT INTO subscription_dismissals (id, user_id, payee_key) VALUES (?, ?, 'avec')",
+            UUID.randomUUID(), userId,
+        )
+        jdbc.update(
             "INSERT INTO invite_codes (id, code_hash, code_hint, created_by, used_by) VALUES (?, ?, 'ABCD', ?, ?)",
             UUID.randomUUID(), UUID.randomUUID().toString(), userId, userId,
         )
@@ -86,6 +90,7 @@ class AccountDeletionIntegrationTest : DatabaseIntegrationTest() {
         ),
         "receivable_rules" to count("SELECT count(*) FROM receivable_rules WHERE user_id = ?", userId),
         "receivable_aliases" to count("SELECT count(*) FROM receivable_aliases WHERE user_id = ?", userId),
+        "subscription_dismissals" to count("SELECT count(*) FROM subscription_dismissals WHERE user_id = ?", userId),
     )
 
     private fun deleteMe(token: String, password: String) = mockMvc.perform(
@@ -130,7 +135,7 @@ class AccountDeletionIntegrationTest : DatabaseIntegrationTest() {
             setOf(
                 "user_preferences", "user_accounts", "categories", "transactions", "user_budgets",
                 "planned_transactions", "category_rules", "goals", "invite_codes", "password_reset_tokens",
-                "receivables", "receivable_rules", "receivable_aliases",
+                "receivables", "receivable_rules", "receivable_aliases", "subscription_dismissals",
             ),
             referencing,
         )
